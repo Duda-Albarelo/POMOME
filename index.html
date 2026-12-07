@@ -184,6 +184,11 @@
         let timeLeft = totalTimeSeconds;
         let timerInterval = null;
         let completedCycles = 0;
+        // Momento exato (em ms) em que o ciclo atual termina.
+        // O tempo restante é sempre calculado a partir dele, então não importa
+        // se o navegador atrasar ou congelar o setInterval em segundo plano.
+        let endTime = null;
+        let wakeLock = null;
 
         const suggestions = [
             "Desenhar algo.",
@@ -269,34 +274,101 @@
             }
         }
 
+        // Calcula o tempo restante pelo relógio real, não por contagem de "ticks"
+        function getRemainingSeconds() {
+            return Math.max(0, Math.ceil((endTime - Date.now()) / 1000));
+        }
+
+        function tick() {
+            if (!isRunning) return;
+            const remaining = getRemainingSeconds();
+            if (remaining !== timeLeft) {
+                timeLeft = remaining;
+                updateDisplay();
+            }
+            if (remaining <= 0) {
+                handleTimerComplete();
+            }
+        }
+
         function toggleTimer() {
             const btn = document.getElementById('startBtn');
             if (isRunning) {
-                // Apenas congela o temporizador
+                // Congela o temporizador guardando quanto falta
                 clearInterval(timerInterval);
+                timeLeft = getRemainingSeconds();
                 isRunning = false;
+                endTime = null;
+                releaseWakeLock();
+                updateDisplay();
                 btn.innerText = isFocusState ? 'Retomar Foco' : 'Retomar Pausa';
                 btn.classList.remove('paused');
             } else {
                 playSound('start');
+                askNotificationPermission();
                 isRunning = true;
+                endTime = Date.now() + timeLeft * 1000;
+                requestWakeLock();
                 btn.innerText = 'Pausar';
                 btn.classList.add('paused');
-                
-                timerInterval = setInterval(() => {
-                    if (timeLeft > 0) {
-                        timeLeft--;
-                        updateDisplay();
-                    } else {
-                        handleTimerComplete();
-                    }
-                }, 1000);
+
+                clearInterval(timerInterval);
+                // Checa várias vezes por segundo; se o navegador atrasar, o
+                // próximo tick corrige o display com base no relógio real.
+                timerInterval = setInterval(tick, 250);
             }
+        }
+
+        // Quando a aba volta a ficar visível, atualiza na hora
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible' && isRunning) {
+                tick();
+                requestWakeLock(); // o navegador solta o bloqueio ao esconder a aba
+            }
+        });
+
+        // Mantém a tela acesa enquanto o timer roda (celular/notebook), se suportado
+        async function requestWakeLock() {
+            try {
+                if ('wakeLock' in navigator && !wakeLock) {
+                    wakeLock = await navigator.wakeLock.request('screen');
+                    wakeLock.addEventListener('release', () => { wakeLock = null; });
+                }
+            } catch (e) {
+                wakeLock = null;
+            }
+        }
+
+        function releaseWakeLock() {
+            if (wakeLock) {
+                wakeLock.release().catch(() => {});
+                wakeLock = null;
+            }
+        }
+
+        // Notificação do sistema para avisar quando o ciclo acaba com a aba escondida
+        function askNotificationPermission() {
+            try {
+                if ('Notification' in window && Notification.permission === 'default') {
+                    Notification.requestPermission();
+                }
+            } catch (e) {}
+        }
+
+        function notify(title, body) {
+            try {
+                if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
+                    const n = new Notification(title, { body, icon: 'icon.svg' });
+                    n.onclick = () => { window.focus(); n.close(); };
+                }
+            } catch (e) {}
         }
 
         function resetTimer() {
             clearInterval(timerInterval);
             isRunning = false;
+            endTime = null;
+            releaseWakeLock();
             document.getElementById('startBtn').innerText = isFocusState ? 'Começar Foco' : 'Começar Pausa';
             document.getElementById('startBtn').classList.remove('paused');
             
@@ -310,7 +382,14 @@
         function handleTimerComplete() {
             clearInterval(timerInterval);
             isRunning = false;
+            endTime = null;
+            releaseWakeLock();
             playSound('alarm');
+            if (isFocusState) {
+                notify('Foco concluído! 🏺', 'Hora da pausa. Volte ao POMOME para escolher o que fazer.');
+            } else {
+                notify('Pausa concluída', 'Pronto para voltar ao foco?');
+            }
 
             if (isFocusState) {
                 isFocusState = false;
